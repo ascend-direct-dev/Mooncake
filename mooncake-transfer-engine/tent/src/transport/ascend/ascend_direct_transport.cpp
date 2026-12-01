@@ -24,6 +24,7 @@
 #include <exception>
 #include <functional>
 #include <map>
+#include <numeric>
 #include <string>
 #include <thread>
 #include <utility>
@@ -277,6 +278,8 @@ Status AscendDirectTransport::install(std::string& local_segment_name,
         finalizeEngines();
         return status;
     }
+    dual_engine_ = options_.agent_mode && !standalone_single_segment_ &&
+                   engines_.size() > 1 && IsAscendA5Soc();
     status = publishLocalEngines();
     if (!status.ok()) {
         finalizeEngines();
@@ -285,6 +288,7 @@ Status AscendDirectTransport::install(std::string& local_segment_name,
     installed_ = true;
     LOG(INFO) << "Installed AscendDirectTransport engines=" << engines_.size()
               << " agent_mode=" << options_.agent_mode
+              << " dual_engine=" << dual_engine_
               << " fabric_mem=" << options_.use_fabric_mem
               << " roce_mode=" << options_.roce_mode
               << " timeout_ms=" << options_.transfer_timeout_ms
@@ -477,6 +481,10 @@ Status AscendDirectTransport::publishLocalEngines() {
     for (const auto& engine : engines_) {
         names.push_back(engine->name());
     }
+    nlohmann::json physical_ids = nlohmann::json::array();
+    for (int32_t phy_id : engine_physical_ids_) {
+        physical_ids.push_back(phy_id);
+    }
     return metadata_->segmentManager().updateLocal(
         [&](SegmentDesc& segment) -> Status {
             if (!std::holds_alternative<MemorySegmentDesc>(segment.detail)) {
@@ -488,6 +496,9 @@ Status AscendDirectTransport::publishLocalEngines() {
                     names.front().get<std::string>();
             }
             detail.device_attrs[kHixlNamesAttr] = names.dump();
+            if (!physical_ids.empty()) {
+                detail.device_attrs[kHixlPhysicalIdsAttr] = physical_ids.dump();
+            }
             return Status::OK();
         });
 }
@@ -585,15 +596,16 @@ std::string AscendDirectTransport::selectRemoteHixl(
         LOG(ERROR) << "Physical device id unavailable for multi-engine route";
         return {};
     }
-    const auto index =
-        mooncake::ReverseDeviceIndex(static_cast<uint32_t>(physical_id),
-                                     static_cast<uint32_t>(indices.size()));
-    if (!index || *index >= indices.size()) {
+    const auto selected = mooncake::SelectRemoteCandidateIndex(
+        indices, static_cast<uint32_t>(physical_id), [&](size_t endpoint_idx) {
+            return resolver.PhysicalIdAt(endpoint_idx);
+        });
+    if (!selected) {
         return {};
     }
-    const std::string& remote = resolver.NameAt(indices[*index]);
-    VLOG(1) << "ACL single-segment route physical=" << physical_id
-            << " S=" << indices.size() << " index=" << *index
+    const std::string& remote = resolver.NameAt(*selected);
+    VLOG(1) << "ACL multi-engine route physical=" << physical_id
+            << " S=" << indices.size() << " selected_idx=" << *selected
             << " endpoint=" << remote;
     return remote;
 }
@@ -1519,12 +1531,16 @@ Status AscendDirectTransport::addMemoryBuffer(
     registered.reserve(desc_list.size());
     std::vector<BufferDesc> shared_records;
     for (auto& desc : desc_list) {
-        // Same gate as classic: standalone, the default-off switch, and remote
-        // access. The caller does not need to mark the Store allocation.
+        // Same gate as classic: standalone, remote access, and either the
+        // explicit single-segment switch or A5 default dual-engine pairing.
         const bool span_all =
             options_.agent_mode && standalone_single_segment_ &&
             engines_.size() > 1 && options.perm != kLocalReadWrite;
-        if (!span_all) {
+        const bool span_dual = options_.agent_mode &&
+                               !standalone_single_segment_ && dual_engine_ &&
+                               engines_.size() > 1 &&
+                               options.perm != kLocalReadWrite;
+        if (!span_all && !span_dual) {
             auto status = addMemoryBuffer(desc, options);
             if (!status.ok()) {
                 rollback(registered);
@@ -1533,15 +1549,25 @@ Status AscendDirectTransport::addMemoryBuffer(
             registered.push_back(reinterpret_cast<void*>(desc.addr));
             continue;
         }
-        const char* buffer_pool =
-            GetAscendEnv("MC_ASCEND_BUFFER_POOL", "ASCEND_BUFFER_POOL");
-        if (buffer_pool != nullptr && buffer_pool[0] != '\0' &&
-            std::strcmp(buffer_pool, "0:0") != 0) {
-            rollback(registered);
-            return Status::InvalidArgument(
-                "MC_ASCEND_STANDALONE_SINGLE_SEGMENT/"
-                "ASCEND_STANDALONE_SINGLE_SEGMENT requires "
-                "MC_ASCEND_BUFFER_POOL/ASCEND_BUFFER_POOL=0:0" LOC_MARK);
+        if (span_all) {
+            const char* buffer_pool =
+                GetAscendEnv("MC_ASCEND_BUFFER_POOL", "ASCEND_BUFFER_POOL");
+            if (buffer_pool != nullptr && buffer_pool[0] != '\0' &&
+                std::strcmp(buffer_pool, "0:0") != 0) {
+                rollback(registered);
+                return Status::InvalidArgument(
+                    "MC_ASCEND_STANDALONE_SINGLE_SEGMENT/"
+                    "ASCEND_STANDALONE_SINGLE_SEGMENT requires "
+                    "MC_ASCEND_BUFFER_POOL/ASCEND_BUFFER_POOL=0:0" LOC_MARK);
+            }
+        }
+        std::vector<size_t> target_engines;
+        if (span_all) {
+            target_engines.resize(engines_.size());
+            std::iota(target_engines.begin(), target_engines.end(), 0);
+        } else {
+            target_engines = mooncake::DualEngineIndices(currentEngineIndex(),
+                                                         engines_.size());
         }
         bool host =
             IsHostMem(desc.location, reinterpret_cast<void*>(desc.addr));
@@ -1554,9 +1580,8 @@ Status AscendDirectTransport::addMemoryBuffer(
 #endif
         std::vector<size_t> registered_engines;
         Status register_error = Status::OK();
-        for (size_t engine_idx = 0; engine_idx < engines_.size();
-             ++engine_idx) {
-            if (!engines_[engine_idx]) {
+        for (size_t engine_idx : target_engines) {
+            if (engine_idx >= engines_.size() || !engines_[engine_idx]) {
                 register_error =
                     Status::InternalError("Invalid HIXL engine index" LOC_MARK);
                 break;
@@ -1588,13 +1613,13 @@ Status AscendDirectTransport::addMemoryBuffer(
         }
 #endif
         desc.transports.push_back(TransportType::AscendDirect);
-        desc.transport_attrs[TransportType::AscendDirect] = "0";
+        desc.transport_attrs[TransportType::AscendDirect] =
+            std::to_string(target_engines.front());
         registered.push_back(reinterpret_cast<void*>(desc.addr));
-        for (size_t engine_idx = 1; engine_idx < engines_.size();
-             ++engine_idx) {
+        for (size_t i = 1; i < target_engines.size(); ++i) {
             BufferDesc extra = desc;
             extra.transport_attrs[TransportType::AscendDirect] =
-                std::to_string(engine_idx);
+                std::to_string(target_engines[i]);
             shared_records.push_back(std::move(extra));
         }
     }

@@ -210,6 +210,7 @@ class AscendDirectTransport : public Transport {
     bool use_shmem_{false};
     // ASCEND_STANDALONE_SINGLE_SEGMENT, read once at install(). Default off.
     bool standalone_single_segment_{false};
+    bool dual_engine_{false};
     // Test-only fault injection and inert unless the test peer sets it (no
     // production caller): startLocalCopy() then treats publishing the group as
     // failed (as if groups_.emplace() threw under memory pressure), so the

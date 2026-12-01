@@ -362,6 +362,8 @@ int TransferExecutorBase::initEngines() {
     }
 
     auto& endpoints = local_segment_desc->rank_info.endpoints;
+    local_engine_physical_ids_.clear();
+    local_segment_desc->rank_info.endpoint_physical_ids.clear();
     for (size_t idx = 0; idx < endpoints.size(); ++idx) {
         if (idx >= local_engine_contexts_.size() ||
             idx >= params_.local_engine_device_ids.size()) {
@@ -382,6 +384,8 @@ int TransferExecutorBase::initEngines() {
                          << idx;
         }
         local_engine_physical_ids_.push_back(physical_id);
+        local_segment_desc->rank_info.endpoint_physical_ids.push_back(
+            physical_id);
         std::vector<uint16_t> excluded_ports;
         for (int attempt = 0; attempt < kMaxAdxlInitAttempts; ++attempt) {
             if (attempt > 0) {
@@ -754,11 +758,9 @@ void TransferExecutorBase::rollbackRegisteredMem(
     }
 }
 
-int TransferExecutorBase::registerMem(void* addr, size_t length,
-                                      adxl::MemType mem_type,
-                                      bool use_buffer_pool,
-                                      bool remote_accessible,
-                                      bool all_engines) {
+int TransferExecutorBase::registerMem(
+    void* addr, size_t length, adxl::MemType mem_type, bool use_buffer_pool,
+    bool remote_accessible, const std::vector<size_t>& target_engine_indices) {
     if (mem_type == adxl::MEM_HOST && use_buffer_pool) {
         LOG(INFO) << "Ignore register host mem:" << addr
                   << " when buffer pool is enabled.";
@@ -791,15 +793,22 @@ int TransferExecutorBase::registerMem(void* addr, size_t length,
     MAKE_GUARD(ctx_restore,
                [saved_ctx]() { (void)aclrtSetCurrentContext(saved_ctx); });
 
-    std::vector<size_t> engine_indices;
-    size_t engine_idx = 0;
-    if (CurrentEngineIndex(adxl_engines_.size(), engine_idx) != 0) {
-        return -1;
-    }
-    engine_indices = {engine_idx};
-    if (all_engines) {
-        engine_indices.resize(adxl_engines_.size());
-        std::iota(engine_indices.begin(), engine_indices.end(), 0);
+    std::vector<size_t> engine_indices = target_engine_indices;
+    if (engine_indices.empty()) {
+        size_t engine_idx = 0;
+        if (CurrentEngineIndex(adxl_engines_.size(), engine_idx) != 0) {
+            return -1;
+        }
+        engine_indices = {engine_idx};
+    } else {
+        for (size_t idx : engine_indices) {
+            if (idx >= adxl_engines_.size()) {
+                LOG(ERROR) << "Engine idx " << idx
+                           << " exceeds adxl_engines size "
+                           << adxl_engines_.size();
+                return -1;
+            }
+        }
     }
 
     adxl::MemDesc mem_desc{};
@@ -926,15 +935,21 @@ std::string TransferExecutorBase::resolveTargetAdxlEngineName(
         LOG(ERROR) << "Physical device id unavailable for multi-engine route";
         return {};
     }
-    const auto index =
-        ReverseDeviceIndex(static_cast<uint32_t>(physical_id),
-                           static_cast<uint32_t>(candidates.size()));
-    if (!index) return {};
-    const auto selected = *std::next(candidates.begin(), *index);
-    VLOG(1) << "ACL single-segment route physical=" << physical_id
-            << " S=" << candidates.size() << " index=" << *index
-            << " endpoint=" << endpoints[selected];
-    return endpoints[selected];
+    const auto& remote_phy_ids = segment_desc->rank_info.endpoint_physical_ids;
+    const bool have_remote_phy_ids = remote_phy_ids.size() == endpoints.size();
+    const auto selected = SelectRemoteCandidateIndex(
+        candidates, static_cast<uint32_t>(physical_id),
+        [&](size_t endpoint_idx) -> int32_t {
+            if (have_remote_phy_ids && endpoint_idx < remote_phy_ids.size()) {
+                return remote_phy_ids[endpoint_idx];
+            }
+            return -1;
+        });
+    if (!selected) return {};
+    VLOG(1) << "ACL multi-engine route physical=" << physical_id
+            << " S=" << candidates.size() << " selected_idx=" << *selected
+            << " endpoint=" << endpoints[*selected];
+    return endpoints[*selected];
 }
 
 bool TransferExecutorBase::resolveLocalCopyDestinations(

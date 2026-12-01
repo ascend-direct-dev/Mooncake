@@ -33,6 +33,7 @@
 #include "ascend_allocator.h"
 #include "transport/ascend_transport/ascend_direct_transport/adxl_compat.h"
 #include "transfer_metadata.h"
+#include "transfer_metadata_plugin.h"
 #include "config.h"
 #include <condition_variable>
 #include <cstring>
@@ -62,6 +63,7 @@ constexpr int kTransferStatusMaxRetries = 1000;
 // threads do not clobber the test thread's current device.
 static thread_local int g_device_id = 0;
 static int g_device_count = 1;
+static std::string g_soc_name = "Ascend910B";
 static std::map<int32_t, int32_t> g_physical_device_ids;
 static thread_local aclrtContext g_context =
     reinterpret_cast<aclrtContext>(0x10000);
@@ -147,6 +149,7 @@ void reset() {
     g_device_id = 0;
     g_get_device_result = ACL_ERROR_NONE;
     g_device_count = 1;
+    g_soc_name = "Ascend910B";
     g_physical_device_ids.clear();
     g_context = ContextForDevice(0);
     g_memcpy_result = ACL_ERROR_NONE;
@@ -198,6 +201,11 @@ int malloc_physical_call_count() {
 void set_device_count(int count) {
     std::lock_guard<std::mutex> lock(g_acl_mutex);
     g_device_count = count;
+}
+
+void set_soc_name(const std::string& soc_name) {
+    std::lock_guard<std::mutex> lock(g_acl_mutex);
+    g_soc_name = soc_name;
 }
 
 void set_thread_context_bound(bool bound) {
@@ -498,6 +506,11 @@ aclError aclrtPointerGetAttributes(const void* ptr,
         attributes->location.type = ACL_MEM_LOCATION_TYPE_HOST;
     }
     return ACL_ERROR_NONE;
+}
+
+const char* aclrtGetSocName() {
+    std::lock_guard<std::mutex> lock(g_acl_mutex);
+    return g_soc_name.c_str();
 }
 
 const char* aclGetRecentErrMsg() {
@@ -2236,6 +2249,249 @@ TEST(AscendDeviceMappingTest, ReversesAndBalancesByPhysicalModulo) {
     EXPECT_EQ(ReverseDeviceIndex(6, 2), 1u);
     EXPECT_EQ(ReverseDeviceIndex(9, 2), 0u);
     EXPECT_FALSE(ReverseDeviceIndex(0, 0));
+}
+
+TEST(AscendDeviceMappingTest, DualEngineIndicesAndDistinctCardSelection) {
+    // 8-engine pairing: 0<->7, 1<->6, 2<->5, 3<->4.
+    for (size_t primary = 0; primary < 8; ++primary) {
+        const auto pair = DualEngineIndices(primary, 8);
+        ASSERT_EQ(pair.size(), 2u);
+        EXPECT_EQ(pair[0], primary);
+        EXPECT_EQ(pair[1], 7 - primary);
+    }
+    // Odd count middle index falls back to (primary + 1) % N.
+    EXPECT_EQ(DualEngineIndices(1, 3), (std::vector<size_t>{1, 2}));
+    EXPECT_EQ(DualEngineIndices(0, 1), (std::vector<size_t>{0}));
+    EXPECT_TRUE(DualEngineIndices(2, 2).empty());
+
+    // Every pair {k, 7-k} across 8 client physical devices never selects same
+    // card and distributes 4 vs 4.
+    for (size_t k = 0; k < 4; ++k) {
+        const std::vector<size_t> candidates = {k, 7 - k};
+        std::map<size_t, int> hits;
+        for (uint32_t phy = 0; phy < 8; ++phy) {
+            const auto selected = SelectRemoteCandidateIndex(
+                candidates, phy, [](size_t) { return -1; });
+            ASSERT_TRUE(selected.has_value());
+            EXPECT_NE(*selected, static_cast<size_t>(phy));
+            ++hits[*selected];
+        }
+        EXPECT_EQ(hits[k], 4);
+        EXPECT_EQ(hits[7 - k], 4);
+    }
+
+    // Explicit physical id lookup overrides raw endpoint index so masked
+    // standalone processes (e.g. endpoints {0..3} mapped to physical {4..7})
+    // still avoid same-card selection.
+    const std::vector<size_t> masked_candidates = {1, 2};
+    const std::vector<int32_t> remote_phy = {4, 5, 6, 7};
+    EXPECT_EQ(
+        SelectRemoteCandidateIndex(masked_candidates, 5,
+                                   [&](size_t idx) { return remote_phy[idx]; }),
+        2u);
+    EXPECT_EQ(
+        SelectRemoteCandidateIndex(masked_candidates, 6,
+                                   [&](size_t idx) { return remote_phy[idx]; }),
+        1u);
+}
+
+TEST_F(AscendDirectTransportTest, A5DualEngine_RegistersTwoEnginesPerSegment) {
+    globalConfig().ascend_agent_mode = true;
+    mock_acl::set_soc_name("Ascend950PR_9579");
+    ContextManager::getInstance().finalize();
+    mock_acl::set_device_count(8);
+    g_physical_device_ids.clear();
+    for (int i = 0; i < 8; ++i) {
+        g_physical_device_ids[i] = i;
+    }
+    ASSERT_TRUE(ContextManager::getInstance().initialize());
+    auto transport = createTransport();
+    ASSERT_NE(transport, nullptr);
+
+    // Segment on device 0 -> engines {0, 7}; segment on device 1 -> {1, 6}.
+    void* buf0 = test_buffer_src_;
+    void* buf1 = test_buffer_dst_;
+    ASSERT_EQ(aclrtSetDevice(0), ACL_ERROR_NONE);
+    g_registered_devices.clear();
+    ASSERT_EQ(transport->registerLocalMemory(buf0, kRegisterMemSize,
+                                             kWildcardLocation, true, true),
+              0);
+    EXPECT_EQ(g_registered_devices, (std::vector<int>{0, 7}));
+
+    ASSERT_EQ(aclrtSetDevice(1), ACL_ERROR_NONE);
+    g_registered_devices.clear();
+    ASSERT_EQ(transport->registerLocalMemory(buf1, kRegisterMemSize,
+                                             kWildcardLocation, true, true),
+              0);
+    EXPECT_EQ(g_registered_devices, (std::vector<int>{1, 6}));
+
+    auto desc = transport->meta()->getSegmentDescByID(LOCAL_SEGMENT_ID);
+    ASSERT_EQ(desc->buffers.size(), 4u);
+    EXPECT_EQ(desc->rank_info.endpoint_physical_ids.size(), 8u);
+    EXPECT_EQ(desc->buffers[0].device_id, 0);
+    EXPECT_EQ(desc->buffers[1].device_id, 7);
+    EXPECT_EQ(desc->buffers[2].device_id, 1);
+    EXPECT_EQ(desc->buffers[3].device_id, 6);
+
+    const int dereg_before = adxl_mock::get_deregister_mem_count();
+    ASSERT_EQ(transport->unregisterLocalMemory(buf0, true), 0);
+    EXPECT_EQ(adxl_mock::get_deregister_mem_count() - dereg_before, 2);
+    EXPECT_EQ(getLocalBufferCount(transport.get()), 2u);
+    ASSERT_EQ(transport->unregisterLocalMemory(buf1, true), 0);
+    EXPECT_EQ(getLocalBufferCount(transport.get()), 0u);
+}
+
+TEST_F(AscendDirectTransportTest, A5DualEngine_NonA5KeepsSingleEngine) {
+    globalConfig().ascend_agent_mode = true;
+    mock_acl::set_soc_name("Ascend910_9391");
+    ContextManager::getInstance().finalize();
+    mock_acl::set_device_count(8);
+    ASSERT_TRUE(ContextManager::getInstance().initialize());
+    auto transport = createTransport();
+    ASSERT_NE(transport, nullptr);
+
+    ASSERT_EQ(aclrtSetDevice(0), ACL_ERROR_NONE);
+    g_registered_devices.clear();
+    ASSERT_EQ(transport->registerLocalMemory(test_buffer_src_, kRegisterMemSize,
+                                             kWildcardLocation, true, true),
+              0);
+    EXPECT_EQ(g_registered_devices, (std::vector<int>{0}));
+    EXPECT_EQ(getLocalBufferCount(transport.get()), 1u);
+    ASSERT_EQ(transport->unregisterLocalMemory(test_buffer_src_, true), 0);
+}
+
+TEST_F(AscendDirectTransportTest, A5DualEngine_LocalBuffersStayOnOneEngine) {
+    globalConfig().ascend_agent_mode = true;
+    mock_acl::set_soc_name("Ascend950PR_9579");
+    ContextManager::getInstance().finalize();
+    mock_acl::set_device_count(8);
+    ASSERT_TRUE(ContextManager::getInstance().initialize());
+    auto transport = createTransport();
+    ASSERT_NE(transport, nullptr);
+
+    ASSERT_EQ(aclrtSetDevice(2), ACL_ERROR_NONE);
+    g_registered_devices.clear();
+    ASSERT_EQ(transport->registerLocalMemory(test_buffer_src_, kRegisterMemSize,
+                                             kWildcardLocation, false, true),
+              0);
+    EXPECT_EQ(g_registered_devices, (std::vector<int>{2}));
+    EXPECT_EQ(getLocalBufferCount(transport.get()), 1u);
+    ASSERT_EQ(transport->unregisterLocalMemory(test_buffer_src_, true), 0);
+}
+
+TEST_F(AscendDirectTransportTest,
+       A5DualEngine_SingleSegmentTakesPrecedenceOnA5) {
+    globalConfig().ascend_agent_mode = true;
+    globalConfig().ascend_standalone_single_segment = true;
+    mock_acl::set_soc_name("Ascend950PR_9579");
+    ContextManager::getInstance().finalize();
+    mock_acl::set_device_count(4);
+    ASSERT_TRUE(ContextManager::getInstance().initialize());
+    auto transport = createTransport();
+    ASSERT_NE(transport, nullptr);
+
+    ASSERT_EQ(aclrtSetDevice(0), ACL_ERROR_NONE);
+    g_registered_devices.clear();
+    ASSERT_EQ(transport->registerLocalMemory(test_buffer_src_, kRegisterMemSize,
+                                             kWildcardLocation, true, true),
+              0);
+    EXPECT_EQ(g_registered_devices, (std::vector<int>{0, 1, 2, 3}));
+    EXPECT_EQ(getLocalBufferCount(transport.get()), 4u);
+    ASSERT_EQ(transport->unregisterLocalMemory(test_buffer_src_, true), 0);
+}
+
+TEST_F(AscendDirectTransportTest, A5DualEngine_ClientRoutesToDistinctCard) {
+    const uint64_t dest = reinterpret_cast<uint64_t>(test_buffer_dst_);
+    mock_acl::set_device_count(1);
+    for (int k = 0; k < 4; ++k) {
+        const int partner = 7 - k;
+        std::map<std::string, int> counts;
+        for (int client_phy = 0; client_phy < 8; ++client_phy) {
+            g_physical_device_ids = {{0, client_phy}};
+            auto transport = createTransport();
+            ASSERT_NE(transport, nullptr);
+            auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
+            desc->name = "standalone-a5";
+            desc->protocol = "ascend";
+            desc->rank_info.hostIp = "192.168.1.100";
+            for (int ep = 0; ep < 8; ++ep) {
+                desc->rank_info.endpoints.push_back("192.168.1.100:" +
+                                                    std::to_string(20000 + ep));
+                desc->rank_info.endpoint_physical_ids.push_back(ep);
+            }
+            for (int engine_idx : {k, partner}) {
+                TransferMetadata::BufferDesc buffer;
+                buffer.addr = dest;
+                buffer.length = kRegisterMemSize;
+                buffer.device_id = engine_idx;
+                desc->buffers.push_back(buffer);
+            }
+            transport->meta()->addLocalSegment(1, desc->name, std::move(desc));
+            const int connects_before = adxl_mock::get_connect_count();
+            const auto result = runRemoteTransfer(
+                transport.get(), test_buffer_src_, 1, dest, kTransferBufSize);
+            ASSERT_TRUE(result.finished);
+            ASSERT_FALSE(result.failed);
+            EXPECT_EQ(adxl_mock::get_connect_count(), connects_before + 1);
+            const std::string chosen = adxl_mock::get_last_connect_target();
+            const std::string same_card_ep =
+                "192.168.1.100:" + std::to_string(20000 + client_phy);
+            EXPECT_NE(chosen, same_card_ep);
+            ++counts[chosen];
+        }
+        const std::string ep_k = "192.168.1.100:" + std::to_string(20000 + k);
+        const std::string ep_p =
+            "192.168.1.100:" + std::to_string(20000 + partner);
+        EXPECT_EQ(counts[ep_k], 4);
+        EXPECT_EQ(counts[ep_p], 4);
+    }
+}
+
+TEST_F(AscendDirectTransportTest,
+       A5DualEngine_MetadataRoundTripsEndpointPhysicalIds) {
+    TransferMetadata server("P2PHANDSHAKE");
+    TransferMetadata client("P2PHANDSHAKE");
+
+    int sockfd = -1;
+    const uint16_t port = findAvailableTcpPort(sockfd);
+    ASSERT_GT(port, 0);
+    const std::string remote_name = "127.0.0.1:" + std::to_string(port);
+
+    auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
+    desc->name = remote_name;
+    desc->protocol = "ascend";
+    desc->rank_info.hostIp = "127.0.0.1";
+    desc->rank_info.endpoints = {"127.0.0.1:20000", "127.0.0.1:20001"};
+    desc->rank_info.endpoint_physical_ids = {4, 5};
+    TransferMetadata::BufferDesc buf;
+    buf.name = "*";
+    buf.addr = 0x100000;
+    buf.length = 4096;
+    buf.device_id = 0;
+    desc->buffers.push_back(buf);
+
+    ASSERT_EQ(
+        server.addLocalSegment(LOCAL_SEGMENT_ID, remote_name, std::move(desc)),
+        0);
+    TransferMetadata::RpcMetaDesc rpc_desc;
+    rpc_desc.ip_or_host_name = "127.0.0.1";
+    rpc_desc.rpc_port = port;
+    rpc_desc.sockfd = sockfd;
+    ASSERT_EQ(server.addRpcMetaEntry(remote_name, rpc_desc), 0);
+
+    auto client_desc = std::make_shared<TransferMetadata::SegmentDesc>();
+    client_desc->name = "127.0.0.1:0";
+    client_desc->protocol = "ascend";
+    client_desc->rank_info.hostIp = "127.0.0.1";
+    client_desc->rank_info.endpoints = {"127.0.0.1:20002"};
+    ASSERT_EQ(client.addLocalSegment(LOCAL_SEGMENT_ID, "127.0.0.1:0",
+                                     std::move(client_desc)),
+              0);
+
+    auto decoded = client.getSegmentDescByName(remote_name);
+    ASSERT_NE(decoded, nullptr);
+    EXPECT_EQ(decoded->rank_info.endpoint_physical_ids,
+              (std::vector<int32_t>{4, 5}));
 }
 
 TEST_F(AscendDirectTransportTest, SingleSegment_ClientRoutesByPhysicalDevice) {

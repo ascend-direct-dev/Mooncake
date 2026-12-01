@@ -567,12 +567,36 @@ std::vector<std::string> ParseHixlNames(const MemorySegmentDesc& detail) {
     return {};
 }
 
+std::vector<int32_t> ParseHixlPhysicalIds(const MemorySegmentDesc& detail) {
+    auto it = detail.device_attrs.find(kHixlPhysicalIdsAttr);
+    if (it == detail.device_attrs.end() || it->second.empty()) {
+        return {};
+    }
+    json parsed = json::parse(it->second, nullptr, false);
+    if (!parsed.is_array()) {
+        return {};
+    }
+    std::vector<int32_t> ids;
+    ids.reserve(parsed.size());
+    for (const auto& item : parsed) {
+        if (!item.is_number_integer()) {
+            return {};
+        }
+        ids.push_back(item.get<int32_t>());
+    }
+    return ids;
+}
+
 const std::string HixlNameResolver::empty_{};
 
 HixlNameResolver::HixlNameResolver(const MemorySegmentDesc& detail) {
     names_ = ParseHixlNames(detail);
     if (names_.size() <= 1) {
         return;
+    }
+    physical_ids_ = ParseHixlPhysicalIds(detail);
+    if (physical_ids_.size() != names_.size()) {
+        physical_ids_.clear();
     }
     ranges_.reserve(detail.buffers.size());
     for (const auto& buf : detail.buffers) {
@@ -636,6 +660,13 @@ const std::string& HixlNameResolver::NameAt(size_t index) const {
         return empty_;
     }
     return names_[index];
+}
+
+int32_t HixlNameResolver::PhysicalIdAt(size_t index) const {
+    if (index >= physical_ids_.size()) {
+        return -1;
+    }
+    return physical_ids_[index];
 }
 
 const std::string& HixlNameResolver::Resolve(uint64_t dest_addr) const {

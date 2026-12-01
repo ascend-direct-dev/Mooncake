@@ -106,7 +106,7 @@ class TransferExecutorBase {
 
     int registerMem(void* addr, size_t length, adxl::MemType mem_type,
                     bool use_buffer_pool, bool remote_accessible,
-                    bool all_engines = false);
+                    const std::vector<size_t>& target_engine_indices = {});
     int deregisterMem(void* addr);
     // Drop every recorded Adxl peer. 0 means the table is empty afterward.
     // Non-zero means at least one Disconnect failed and that peer was kept.

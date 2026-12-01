@@ -275,6 +275,13 @@ int AscendDirectTransport::allocateLocalSegmentID() {
                                           host_ip, desc.get());
         if (ret != 0) return ret;
     }
+    dual_engine_ = agent_mode_ && !single_segment_ &&
+                   local_engine_contexts_.size() > 1 && IsAscendA5Soc();
+    if (dual_engine_) {
+        LOG(INFO) << "[AscendTE] A5 SoC standalone dual-engine registration "
+                     "enabled for "
+                  << local_engine_contexts_.size() << " engines";
+    }
     metadata_->addLocalSegment(LOCAL_SEGMENT_ID, local_server_name_,
                                std::move(desc));
     return 0;
@@ -442,26 +449,46 @@ int AscendDirectTransport::registerLocalMemory(void* addr, size_t length,
         return ERR_INVALID_ARGUMENT;
     }
 
-    const bool all_engines = single_segment_ && remote_accessible;
-    if (all_engines) {
-        if (transfer_executor_->getUseBufferPool()) {
-            LOG(ERROR) << "MC_ASCEND_STANDALONE_SINGLE_SEGMENT/"
-                          "ASCEND_STANDALONE_SINGLE_SEGMENT requires "
-                          "MC_ASCEND_BUFFER_POOL/ASCEND_BUFFER_POOL=0:0";
-            return ERR_INVALID_ARGUMENT;
+    if (single_segment_ && remote_accessible &&
+        transfer_executor_->getUseBufferPool()) {
+        LOG(ERROR) << "MC_ASCEND_STANDALONE_SINGLE_SEGMENT/"
+                      "ASCEND_STANDALONE_SINGLE_SEGMENT requires "
+                      "MC_ASCEND_BUFFER_POOL/ASCEND_BUFFER_POOL=0:0";
+        return ERR_INVALID_ARGUMENT;
+    }
+
+    std::vector<size_t> target_engines;
+    if (remote_accessible &&
+        (single_segment_ ||
+         (dual_engine_ && !transfer_executor_->getUseBufferPool()))) {
+        if (single_segment_) {
+            target_engines.resize(local_engine_contexts_.size());
+            std::iota(target_engines.begin(), target_engines.end(), 0);
+        } else {
+            const int32_t primary_id = buffer_desc.device_id;
+            if (primary_id < 0 || static_cast<size_t>(primary_id) >=
+                                      local_engine_contexts_.size()) {
+                LOG(ERROR) << "Invalid device id:" << primary_id;
+                return -1;
+            }
+            target_engines = DualEngineIndices(static_cast<size_t>(primary_id),
+                                               local_engine_contexts_.size());
         }
-        // Register once per engine, keeping every handle under this address.
-        // Publish the existing BufferDesc format once all engines are ready.
-        int ret = transfer_executor_->registerMem(addr, length, mem_type, false,
-                                                  remote_accessible, true);
+    }
+    if (!target_engines.empty()) {
+        // Register once per target engine, keeping every handle under this
+        // address. Publish the existing BufferDesc format once all engines are
+        // ready.
+        int ret = transfer_executor_->registerMem(
+            addr, length, mem_type, false, remote_accessible, target_engines);
         if (ret != 0) return ret;
-        for (size_t i = 0; i < local_engine_contexts_.size(); ++i) {
-            buffer_desc.device_id = static_cast<int32_t>(i);
+        for (size_t engine_idx : target_engines) {
+            buffer_desc.device_id = static_cast<int32_t>(engine_idx);
             metadata_->addLocalMemoryBuffer(buffer_desc, false);
         }
         ret = update_metadata ? metadata_->updateLocalSegmentDesc() : 0;
         if (ret != 0) {
-            for (size_t i = 0; i < local_engine_contexts_.size(); ++i) {
+            for (size_t i = 0; i < target_engines.size(); ++i) {
                 metadata_->removeLocalMemoryBuffer(
                     addr,
                     [length](const BufferDesc& buffer) {
@@ -528,7 +555,7 @@ int AscendDirectTransport::unregisterLocalMemory(void* addr,
     if (ret != 0) {
         return ret;
     }
-    if (single_segment_) {
+    if (single_segment_ || dual_engine_) {
         // Multi-engine registrations share an address. Remove every record
         // before publishing, after all handles have been deregistered.
         const auto desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
